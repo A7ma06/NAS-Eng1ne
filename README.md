@@ -1,44 +1,119 @@
-# NAS-Eng1ne
+# NAS-Eng1ne V3
 
-A 16-slot, single-symbol order book in SystemVerilog. The Nexys Video ran **48 commands at 150 MHz**. Every response matched the Python reference book.
+**A new order every 3 clocks. The best bid and ask 7 clocks later, every single time. Running at 200 MHz on a real FPGA.**
 
-[RTL](hw/rtl) · [Reproduce the capture](docs/build.md#150-mhz-hardware-replay) · [Hardware data](docs/data/ila150) · [Verification](verification)
+A 16-slot order book in SystemVerilog. You send it orders to add, cancel or trade, and it gives you back the best bid and ask.
 
-## System architecture
+| | V2 | V3 | |
+|---|---:|---:|---:|
+| Typical answer | 193 ns | **35 ns** | **5.5× faster** |
+| Worst answer | 233 ns | **35 ns** | **6.7× faster** |
+| Orders per second | 4.9 million | **66.7 million** | **13.6× more** |
+| Clock | 150 MHz | **200 MHz** | 1.33× |
+| Size in the board test | 212 LUTs, 103 FFs | 1,144 LUTs, 1,135 FFs | the price I paid |
 
-![The planned Nasdaq ITCH feed and paper order path appear above the 150 MHz hardware replay in red.](docs/assets/architecture.svg)
+The whole engine on its own is 2,152 LUTs, which is 1.6% of the chip. V2 is still here under the [`v2` tag](https://github.com/A7ma06/NAS-Eng1ne/tree/v2).
 
-**On the FPGA** · The [replay controller](hw/rtl/replay48.sv) sends one custom 128-bit command at a time. The [manager](hw/rtl/order_manager.sv) updates the [order store](hw/rtl/order_store.sv). The [scanner](hw/rtl/bbo_engine.sv) finds the highest bid and lowest ask. The controller checks both prices, their validity flags and the error response before sending the next command.
+## Why I rebuilt it
 
-**Planned** · Receive [Nasdaq TotalView-ITCH 5.0](https://www.nasdaqtrader.com/content/technicalsupport/specifications/dataproducts/NQTVITCHSpecification_5.0.pdf) over 1 GbE, unpack MoldUDP64 and decode the ITCH messages. The indexed book will support 64-bit order references, partial cancels and replacements. The 10 GbE stage targets a future board with SFP+.
+I was reading *SystemVerilog for Design* and realised there could be a better way to do this. V2 checked one slot at a time, and it did that twice for every order: once to find the order, then again to find the best price. I got so excited to fix it that I didn't sleep.
 
-## Hardware replay at 150 MHz
+## What changed
 
-![Original Nexys Video ILA capture showing 48 commands and the final bid of 0x6C and ask of 0x72](docs/assets/ila150.png)
+![V2 searches one slot at a time and takes 20 to 35 clocks. V3 checks all 16 slots at once and always takes 7.](docs/assets/v2-vs-v3.svg)
 
-[Original ILA CSV](docs/data/ila150/replay_014837.csv) · [Replay checker](verification/check150.py) · [Engine timing path](docs/data/ila150/engine.rpt)
+| | V2 | V3 | Why |
+|---|---|---|---|
+| [Order store](hw/rtl/order_store.sv) | Shows one slot per clock | Shows all 16 slots, all the time | Nothing has to queue for it |
+| [Finding the order](hw/rtl/order_manager.sv) | Counts through the slots | 16 comparators at once | 16 clocks become 1 |
+| [Best price](hw/rtl/bbo_engine.sv) | Scans all 16 slots again | Knockout: 16, 8, 4, 2, 1 | 16 clocks become 4 |
+| [Control](hw/rtl/market_top.sv) | A state machine makes the parts take turns | No turns, they overlap | A new order every 3 clocks |
 
-The FPGA completed **39 updates and 9 expected rejections**. The last response arrived at sample 1,701 with a bid of **108** and an ask of **114**. The board asserted PASS at sample 1,703. All 2,048 samples matched RTL simulation on the command, quote and status signals. The [clock check](docs/build.md#clock-and-sample-checks) measured a 3:2 ratio to the board’s 100 MHz reference.
+![Orders A, B and C overlap, starting three clocks apart.](docs/assets/pipeline.svg)
 
-| Commands | What the replay checks |
+## Getting to 200 MHz
+
+My first try only reached 183 MHz. I could've settled for 190 and gone to bed, but I wanted 200.
+
+What clicked was going through the Vivado timing report and the path diagram. It made me understand my own design a lot more closely and gave me ideas for what to fix.
+
+![The clock limit goes from 183 to 193 to 197 to 213 MHz.](docs/assets/timing.svg)
+
+| What was slow | What I did |
 |---|---|
-| 1–7 | Improve the bid, cancel it, fill the ask in two trades and empty the book |
-| 8–23 | Reject missing IDs, duplicates, zero sizes, overfills and an invalid opcode. Preserve tied bids |
-| 24–39 | Fill all 16 slots with alternating bids and asks |
-| 40–48 | Reject overflow, reuse the last slot and recover the next best price |
+| **Trade check.** One 32-bit compare, then a decision, then 65 registers, all in one clock | Every slot compares its own quantity two clocks earlier |
+| **Price knockout.** It checked if a slot was valid, then compared prices | Do both at the same time, then pick the winner |
+| **Zero check.** Looked at 32 bits right before writing | Check it one clock earlier and save the answer in 1 bit |
 
-## Implementation · Artix-7 XC7A200T-1
+It's the same idea each time: **don't make the last step wait for something you could've worked out earlier.** The worst path went from 7 levels of logic to 3, and it still takes 7 clocks.
 
-| Vivado 2026.1 build | Setup slack | Hold slack | Pulse width slack | Fully routed nets |
-|---|---:|---:|---:|---:|
-| [150 MHz · 48 commands with ILA](docs/data/ila150/timing.rpt) | +0.432 ns | +0.054 ns | +2.083 ns | [4,806 / 4,806](docs/data/ila150/route.rpt) |
-| [150 MHz · six commands without ILA](docs/data/routed150/timing.rpt) | +0.284 ns | +0.037 ns | +2.083 ns | [432 / 432](docs/data/routed150/route.rpt) |
-| [100 MHz · six commands with ILA](docs/data/ila100/timing.rpt) | +3.142 ns | +0.050 ns | +3.750 ns | [3,956 / 3,956](docs/data/ila100/route.rpt) |
+The zero check was one extra flip-flop, and it took me from just missing to 0.317 ns to spare. [Timing](docs/reports/timing.rpt) · [Size](docs/reports/utilisation.rpt) · [Routing](docs/reports/route.rpt)
 
-In the [48-command build](docs/data/ila150/utilisation.rpt), the engine used **212 LUTs, 103 flip-flops, zero BRAM and zero DSP blocks**. The complete design used 1,966 LUTs and 3,507 flip-flops including the replay, ILA and debug hub. The [DRC report](docs/data/ila150/drc.rpt) lists four warnings, detailed in the [build notes](docs/build.md#clock-and-sample-checks).
+## On the board
 
-## Simulation
+![V2 takes 11.1 microseconds for 48 orders. V3 takes 2.6.](docs/assets/board.svg)
 
-The [cocotb regression](verification/test_market.py) checked 20,000 commands against a [Python order book](verification/order_book.py). The mixed stream included 3,122 expected rejections. The 10,000 valid updates took **29 cycles at p50** and **35 cycles at p99**, averaging **4.082 million updates/s** with a simulated 125 MHz clock.
+I ran it on a Nexys Video at 200 MHz with the same 48 orders I used for V2. All 48 answers were right, including the 9 orders it's meant to reject, and all 2,048 samples I captured matched the simulation. [Capture](docs/board/capture.csv) · [Timing](docs/board/timing.rpt) · [Size](docs/board/utilisation.rpt)
 
-[Run the tests](docs/build.md#simulate) · [Timing experiments](docs/build.md#timing-experiments) · [Earlier 100 MHz capture](docs/build.md#100-mhz-hardware-replay)
+This test sends one order at a time, so it proves the answers and the 7 clocks. The new order every 3 clocks is checked in simulation for now.
+
+## Run it yourself
+
+You need Python 3.12 or newer and Icarus Verilog 12.
+
+```sh
+git clone https://github.com/A7ma06/NAS-Eng1ne
+cd NAS-Eng1ne
+python3 -m pip install -r verification/requirements.txt
+python3 verification/run.py
+```
+
+You should get exactly this:
+
+```
+15 directed tests passed
+30,000 random orders matched the Python book, 6,244 of them correctly rejected
+Answer after 7 clocks every time, 35 ns at 200 MHz
+New order every 3 clocks, 66.7 million orders/s at 200 MHz
+```
+
+It checks every answer, and the whole book after every order, against a [separate Python version](verification/order_book.py).
+
+To check my board capture yourself:
+
+```sh
+python3 verification/check_board.py
+```
+
+With Vivado 2026.1:
+
+```sh
+vivado -mode batch -source hw/vivado/timing.tcl   # timing of the engine
+vivado -mode batch -source hw/board/build.tcl     # bitstream for a Nexys Video
+```
+
+On the board, LED1 means it passed and LED2 means it failed. [capture.tcl](hw/board/capture.tcl) records the run.
+
+## Use it
+
+Top module: [`market_top`](hw/rtl/market_top.sv). Send one 128-bit word when `in_valid` and `in_ready` are both high. When `done` goes high, read the prices and `error`.
+
+| Bits | Field |
+|---|---|
+| 127:126 | 0 add, 1 cancel, 2 trade |
+| 125:118 | Symbol. Stored but not used yet, so keep to one symbol |
+| 117:86 | Order ID |
+| 85:54 | Price |
+| 53:22 | Quantity |
+| 21:1 | Spare |
+| 0 | 1 buy, 0 sell |
+
+`error` means the order was rejected: an ID that's already in the book, an ID that isn't there, zero quantity, a trade bigger than the order, or a full book.
+
+## Next: V4
+
+Every order in V3 lives in flip-flops. That's why it's so fast, but it's also why it can't get big. V4 moves the book into block RAM and grows it to 1,000 to 4,000 orders, maybe with AXI too. And a lot more timing work, because that was the best part.
+
+---
+
+V2 times are from its own 10,000-order benchmark at 150 MHz.

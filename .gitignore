@@ -1,14 +1,6 @@
 build/
+__pycache__/
 *.jou
 *.log
 .Xil/
-__pycache__/
-*.dcp
-*.bit
-*.ltx
-hw/quartus/db/
-hw/quartus/incremental_db/
-hw/quartus/output_files/
-*.qws
-*.bak
 .venv/

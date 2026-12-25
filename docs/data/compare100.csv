@@ -1,3 +1,0 @@
-design,clock_MHz,setup_ns,hold_ns
-baseline,100,0.526,0.049
-candidate,100,1.318,0.079

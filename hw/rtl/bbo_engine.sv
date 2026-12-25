@@ -1,127 +1,79 @@
 `timescale 1ns/1ps
 module bbo_engine #(
     parameter integer DEPTH = 16
-) (
-    input logic rst,
-    input logic clk,
-    input logic start,
-    input logic [31:0] read_price,
-    input logic read_valid,
-    input logic read_side,
+)(
+    input logic rst,clk,
+    input logic [DEPTH-1:0] all_valid,
+    input logic [DEPTH-1:0] all_side,
+    input logic [DEPTH-1:0][31:0] all_price,
 
-    output logic [$clog2(DEPTH)-1:0] scan_addr,
     output logic [31:0] best_bid,
     output logic [31:0] best_ask,
     output logic best_bid_valid,
-    output logic best_ask_valid,
-    output logic done
+    output logic best_ask_valid
 );
-typedef enum logic [1:0] { 
-    IDLE,
-    SCAN,
-    DONE
- } state_t;
-    state_t state, next_state;
 
-// best bid
-always_ff @(posedge clk) begin
-    if (rst || (state == IDLE && start)) begin
-        best_bid <= 32'd0;
+logic [DEPTH-1:0][32:0] bid_slot, ask_slot;
+logic [DEPTH-1:1][32:0] bid_win, ask_win;
+logic [2*DEPTH-1:0][32:0] bid, ask;
+
+assign bid = {bid_slot, bid_win, 33'd0};
+assign ask = {ask_slot, ask_win, 33'd0};
+
+genvar s, n;
+
+generate
+
+    for (s = 0; s < DEPTH; s++) begin : g_slot
+
+        assign bid_slot[s] =
+            (all_valid[s] && all_side[s])
+            ? {1'b1, all_price[s]} : 33'd0;
+
+        assign ask_slot[s] =
+            (all_valid[s] && !all_side[s])
+            ? {1'b1, ~all_price[s]} : 33'd0;
+
     end
-    else if (read_price > best_bid &&
-            read_valid &&
-            read_side == 1 &&
-            state == SCAN) begin
-        best_bid <= read_price;
-    end
-    end
-// best ask
-always_ff @(posedge clk) begin
-    if (rst || (state == IDLE && start)) begin
-        best_ask <= 32'hFFFFFFFF;
-    end
-    else if (read_price < best_ask &&
-            read_valid &&
-            read_side == 0 &&
-            state == SCAN) begin
-        best_ask <= read_price;
-    end
-    end
-// state declaration
-always_ff @(posedge clk) begin
-    if (rst) begin
-        state <= IDLE;
-    end
-        else begin
-            state <= next_state;
+    for (n = 1; n < DEPTH; n++) begin : g_node
+            logic bid_pick, ask_pick;   // 1 = left one wins
+
+        if (n >= DEPTH/2) begin : g_slots       // round 1
+            assign bid_pick = bid[2*n][32] && (!bid[2*n+1][32] ||
+                              all_price[2*n-DEPTH] > all_price[2*n+1-DEPTH]);
+            assign ask_pick = ask[2*n][32] && (!ask[2*n+1][32] ||
+                              all_price[2*n-DEPTH] < all_price[2*n+1-DEPTH]);
         end
-    end
-// scan_addr increment
-always_ff @(posedge clk) begin
-    if (rst || state == IDLE) begin
-        scan_addr <= '0;
-    end
-        else if (state == SCAN &&
-                scan_addr != DEPTH - 1) begin
-        scan_addr <= scan_addr + 1'b1 ;
-        end
-    end
-// flag to make sure we r using a valid value not inital value
-always_ff @(posedge clk) begin
-    if(rst || (state == IDLE && start)) begin
-        best_ask_valid <= 0;
-    end else if(state == SCAN &&
-             (read_valid == 1 &&
-              read_side == 0))
-        best_ask_valid <= 1'b1;
-    
-    end
-
-always_ff @(posedge clk) begin
-    if(rst || (state == IDLE && start)) begin
-        best_bid_valid <= 0;
-    end else if(state == SCAN &&
-             (read_valid == 1 &&
-              read_side == 1))
-        best_bid_valid <= 1'b1;
-    
-    end
-
-// fsm
-always_comb begin
-    next_state = state;
-
-    case (state) 
-
-
-    IDLE: begin
-        if (start == 1) begin
-            next_state = SCAN;
-        end
-        else begin 
-            next_state = IDLE;
-        end
+        else begin : g_winners                  // rounds 2 to 4, same as before
+            assign bid_pick = bid[2*n] > bid[2*n+1];
+            assign ask_pick = ask[2*n] > ask[2*n+1];
         end
 
-    SCAN: begin
-        
-    if (scan_addr == DEPTH - 1)
-        next_state = DONE;
-    else begin
-        next_state = SCAN;
+        always_ff @(posedge clk) begin
+
+            if (rst) begin
+                bid_win[n] <= '0;
+                ask_win[n] <= '0;
+            end
+
+            else begin
+
+                bid_win[n] <=
+                    bid_pick ? bid[2*n] : bid[2*n+1];
+
+                ask_win[n] <=
+                    ask_pick ? ask[2*n] : ask[2*n+1];
+
+            end
         end
-        end
 
-    DONE: begin
-        next_state = IDLE;
     end
+endgenerate
 
+assign best_bid_valid = bid_win[1][32];
+assign best_bid = bid_win[1][31:0];
 
-    default: next_state = IDLE;
-
-
-    endcase
-    end
-  assign done = (state == DONE);
+assign best_ask_valid = ask_win[1][32];
+assign best_ask = ~ask_win[1][31:0];
 
 endmodule
